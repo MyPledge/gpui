@@ -89,6 +89,11 @@ pub struct WindowsWindowState {
     /// Shared with [`WindowsPlatformState::cursor_visible`].
     pub cursor_visible: Arc<AtomicBool>,
     pub nc_button_pressed: Cell<Option<u32>>,
+    /// Screen-space cursor position recorded from the client-area mouse-down message.
+    /// `handle_start_window_move` compares it with the cursor when the posted move
+    /// message runs, so the initial delta is applied before `DefWindowProc` anchors
+    /// the modal move loop at the current cursor.
+    pub(crate) window_move_anchor: Cell<Option<POINT>>,
 
     pub display: Cell<WindowsDisplay>,
     /// Shared with [`WindowsPlatformState::draw_coordinator`] and every other window.
@@ -203,6 +208,7 @@ impl WindowsWindowState {
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
             nc_button_pressed: Cell::new(nc_button_pressed),
+            window_move_anchor: Cell::new(None),
             display: Cell::new(display),
             fullscreen: Cell::new(fullscreen),
             pending_show: Cell::new(None),

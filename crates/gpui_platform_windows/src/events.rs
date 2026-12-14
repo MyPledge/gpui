@@ -528,6 +528,16 @@ impl WindowsWindowInner {
         };
         let x = lparam.signed_loword();
         let y = lparam.signed_hiword();
+        let mut screen_point = POINT {
+            x: x as i32,
+            y: y as i32,
+        };
+        self.state.window_move_anchor.set(
+            // SAFETY: `screen_point` is a valid in/out point and `handle` is this window.
+            unsafe { ClientToScreen(handle, &mut screen_point) }
+                .as_bool()
+                .then_some(screen_point),
+        );
         let physical_point = point(DevicePixels(x as i32), DevicePixels(y as i32));
         let click_count = self.state.click_state.update(button, physical_point);
         let scale_factor = self.state.scale_factor.get();
@@ -551,6 +561,7 @@ impl WindowsWindowInner {
         button: MouseButton,
         lparam: LPARAM,
     ) -> Option<isize> {
+        self.state.window_move_anchor.set(None);
         unsafe { ReleaseCapture().log_err() };
 
         let Some(mut func) = self.state.callbacks.input.take() else {
@@ -1464,10 +1475,47 @@ impl WindowsWindowInner {
     /// mouse-down dispatch, so the modal loop's `WM_TIMER` pumping cannot
     /// re-enter GPUI while an input callback still borrows the app.
     fn handle_start_window_move(&self, handle: HWND) -> Option<isize> {
-        let mut cursor = POINT::default();
-        // SAFETY: `cursor` is a valid out-parameter for this call.
-        unsafe { GetCursorPos(&mut cursor).log_err() };
-        let lparam = LPARAM(((cursor.y as isize) << 16) | (cursor.x as isize & 0xFFFF));
+        // Use the screen point captured on mouse-down, not the cursor at the time
+        // this posted message is handled. Otherwise a fast initial movement would
+        // become the move loop's anchor and the window would swallow that delta.
+        let cursor = self.state.window_move_anchor.take().unwrap_or_else(|| {
+            let mut cursor = POINT::default();
+            // SAFETY: `cursor` is a valid out-parameter for this call.
+            unsafe { GetCursorPos(&mut cursor).log_err() };
+            cursor
+        });
+        let mut current_cursor = cursor;
+        // SAFETY: `current_cursor` is a valid out-parameter for this call.
+        unsafe { GetCursorPos(&mut current_cursor).log_err() };
+
+        // DefWindowProc anchors the modal move loop at the cursor when it is
+        // called, not at the point in this message. If the pointer moved while
+        // this posted message was queued, apply that first delta ourselves so
+        // it is not swallowed when the loop starts.
+        let dx = current_cursor.x - cursor.x;
+        let dy = current_cursor.y - cursor.y;
+        if dx != 0 || dy != 0 {
+            let mut bounds = RECT::default();
+            // SAFETY: `bounds` is a valid out-parameter for this call.
+            if unsafe { GetWindowRect(handle, &mut bounds) }.is_ok() {
+                // SAFETY: `handle` is this window and the call carries no pointers.
+                unsafe {
+                    SetWindowPos(
+                        handle,
+                        None,
+                        bounds.left + dx,
+                        bounds.top + dy,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .log_err();
+                }
+            }
+        }
+
+        let lparam =
+            LPARAM(((current_cursor.y as isize) << 16) | (current_cursor.x as isize & 0xFFFF));
         // SAFETY: `handle` is this window and the message carries no pointers.
         unsafe { ReleaseCapture().log_err() };
         // SAFETY: `handle` is this window and the message carries no pointers.
