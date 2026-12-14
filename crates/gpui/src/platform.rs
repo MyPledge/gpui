@@ -123,6 +123,23 @@ impl WindowVisibility {
     }
 }
 
+/// The outcome of presenting one drawn frame.
+///
+/// A platform reports [`Skipped`](Self::Skipped) when it could not present the
+/// frame but no corrective action is needed, such as while a graphics device is
+/// recovering. Anything that waits for a frame to be on screen before revealing
+/// the window must wait for [`Presented`](Self::Presented) instead.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PresentStatus {
+    /// The frame reached the display.
+    #[default]
+    Presented,
+    /// The frame was not presented and the window's contents are unchanged.
+    Skipped,
+    /// Presenting the frame failed.
+    Failed,
+}
+
 /// A change to the connected displays, reported through
 /// [`App::observe_displays`](crate::App::observe_displays).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -608,6 +625,17 @@ pub trait Platform: 'static {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
     fn write_to_clipboard(&self, item: ClipboardItem);
+
+    /// Writes a clipboard item and reports whether the platform accepted it.
+    ///
+    /// The default implementation delegates to [`Platform::write_to_clipboard`]
+    /// and reports success, which keeps every platform source-compatible. A
+    /// platform that can observe the OS result overrides this to return the
+    /// failure; callers then keep the user's text where a write did not land.
+    fn try_write_to_clipboard(&self, item: ClipboardItem) -> Result<(), ClipboardWriteError> {
+        self.write_to_clipboard(item);
+        Ok(())
+    }
 
     /// Reads the clipboard, resolving once its contents are available.
     ///
@@ -1291,6 +1319,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         false
     }
     fn resize(&mut self, size: Size<Pixels>);
+    /// Sets the client area's bounds in the global coordinate space.
+    ///
+    /// Backends that can move their windows apply the origin and size in one
+    /// call so observers see a single geometry change. The default keeps the
+    /// origin and only resizes, for backends without window movement.
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>) {
+        self.resize(bounds.size)
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
@@ -1393,6 +1429,23 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Presents the drawn scene and reports whether it reached the display.
+    ///
+    /// The default implementation draws the scene and assumes the frame was
+    /// presented. Platforms that can detect a skipped or failed presentation,
+    /// such as while recovering a graphics device, should override this.
+    fn present(&self, scene: &Scene) -> PresentStatus {
+        self.draw(scene);
+        PresentStatus::Presented
+    }
+    /// Shows the window.
+    ///
+    /// `focus` asks the platform to bring the window to the foreground. Callers
+    /// that reveal a hidden window wait for [`Self::present`] to report
+    /// [`PresentStatus::Presented`] before calling this.
+    fn show(&self, _focus: bool) {}
+    /// Hides the window.
+    fn hide(&self) {}
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
@@ -3347,6 +3400,36 @@ impl std::fmt::Display for ClipboardReadError {
 }
 
 impl std::error::Error for ClipboardReadError {}
+
+/// An error produced by [`Platform::try_write_to_clipboard`].
+///
+/// Callers surface these failures to users, so the variants distinguish the
+/// condition that keeps the write from happening at all from one that the
+/// platform rejected after opening the clipboard.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipboardWriteError {
+    /// The platform could not open the clipboard, usually because another
+    /// application is holding it.
+    Busy(String),
+    /// The platform opened the clipboard but refused the write.
+    Denied(String),
+}
+
+impl std::fmt::Display for ClipboardWriteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy(message) => write!(formatter, "the clipboard is busy: {message}"),
+            Self::Denied(message) => {
+                write!(
+                    formatter,
+                    "the platform refused the clipboard write: {message}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ClipboardWriteError {}
 
 /// Either a ClipboardString or a ClipboardImage
 #[derive(Clone, Debug, Eq, PartialEq)]

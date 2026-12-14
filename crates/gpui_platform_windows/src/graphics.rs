@@ -61,6 +61,10 @@ mod unavailable {
             match *self {}
         }
 
+        pub(crate) fn is_skipping_draws(&self) -> bool {
+            match *self {}
+        }
+
         #[cfg(feature = "test-support")]
         pub(crate) fn render_to_image(
             &mut self,

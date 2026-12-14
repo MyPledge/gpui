@@ -462,6 +462,11 @@ impl D3D11Renderer {
         Ok(())
     }
 
+    /// Whether drawing is paused while recovering from a lost device.
+    pub fn is_skipping_draws(&self) -> bool {
+        self.skip_draws
+    }
+
     /// Renders and presents a scene unless drawing is paused after device recovery.
     pub fn draw(
         &mut self,

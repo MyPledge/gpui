@@ -16,16 +16,16 @@ use crate::{
     KeyContext, KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex,
     Modifiers, ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent,
     MouseUpEvent, PaintedPath, Path, PathHash, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority,
-    PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage, RenderImageParams,
-    RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X,
-    SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size, SpriteAnimation,
-    SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, Task, TextInputConfiguration, TextInputStateChange,
-    TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
-    Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams, WindowTextSystem,
-    WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PresentStatus,
+    Priority, PromptButton, PromptLevel, Quad, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    SpriteAnimation, SpriteAnimationId, StrikethroughStyle, Style, SubpixelSprite, Subscription,
+    SystemWindowTab, SystemWindowTabController, TabStopMap, Task, TextInputConfiguration,
+    TextInputStateChange, TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowInsets, WindowOptions, WindowParams,
+    WindowTextSystem, WindowVisibility, point, prelude::*, px, rems, size, transparent_black,
 };
 
 use crate::gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer};
@@ -1604,6 +1604,10 @@ pub struct Window {
         SingleSubscriberSet<Box<dyn FnMut(WindowVisibility, &mut Window, &mut App) -> bool>>,
     hovered: Rc<Cell<bool>>,
     pub(crate) needs_present: Rc<Cell<bool>>,
+    /// Whether to show the window, and with what focus intent, once the next
+    /// frame has been presented. Set by [`Window::show_window`] and consumed
+    /// only by a successful presentation.
+    pending_show: Option<bool>,
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
@@ -2808,6 +2812,7 @@ impl Window {
             visibility_observers: SingleSubscriberSet::new(),
             hovered,
             needs_present,
+            pending_show: None,
             scene_animation_interval,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
@@ -3074,6 +3079,30 @@ impl Window {
     /// Close this window.
     pub fn remove_window(&mut self) {
         self.removed = true;
+    }
+
+    /// Reveals this window once the next frame it draws has been presented.
+    ///
+    /// The first frame a hidden window draws must already contain the window's
+    /// final appearance, so this marks the window as needing a frame and shows
+    /// it only after the platform reports that the frame reached the display. A
+    /// presentation that is skipped or fails leaves the window hidden and the
+    /// request pending, so a later successful frame still reveals it.
+    ///
+    /// `focus` asks the platform to bring the revealed window to the
+    /// foreground.
+    pub fn show_window(&mut self, focus: bool) {
+        self.pending_show = Some(focus);
+        self.needs_present.set(true);
+        self.refresh();
+        self.platform_window.schedule_frame();
+        self.invalidator.wake_platform();
+    }
+
+    /// Hides this window and cancels any reveal that has not happened yet.
+    pub fn hide_window(&mut self) {
+        self.pending_show = None;
+        self.platform_window.hide();
     }
 
     /// Obtain the currently focused [`FocusHandle`]. If no elements are focused, returns `None`.
@@ -3617,6 +3646,14 @@ impl Window {
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
         self.platform_window.resize(size);
+    }
+
+    /// Set the window's client area bounds in the global coordinate space.
+    ///
+    /// Backends may apply this asynchronously; bounds observers fire once the
+    /// platform reports the new geometry, not when this method returns.
+    pub fn set_bounds(&mut self, bounds: Bounds<Pixels>) {
+        self.platform_window.set_bounds(bounds);
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -4434,7 +4471,7 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
-        self.platform_window.draw(&self.rendered_frame.scene);
+        let present_status = self.platform_window.present(&self.rendered_frame.scene);
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,
@@ -4445,6 +4482,11 @@ impl Window {
             self.scene_animation_interval.get().is_some(),
         );
         self.needs_present.set(false);
+        if present_status == PresentStatus::Presented {
+            if let Some(focus) = self.pending_show.take() {
+                self.platform_window.show(focus);
+            }
+        }
         profiling::finish_frame!();
     }
 
@@ -9011,18 +9053,19 @@ mod tests {
     use smallvec::SmallVec;
 
     use crate::executor::TaskExt as _;
+    use crate::platform::PlatformWindow as _;
     use crate::{
         AnyWindowHandle, AppContext as _, AtlasKey, BackGestureEvent, BackGesturePhase, Bounds,
         ContentMask, Context, Corners, CursorStyle, DevicePixels, DispatchPhase, DragMoveEvent,
         Empty, Entity, ExternalDragPayload, ExternalPaths, FileDragPaths, FileDropEvent,
         FocusHandle, FontId, GlyphId, InputEvent as _, InteractiveElement as _, IntoElement,
         KeyDownEvent, Keystroke, LongPressEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-        MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput, Point, Render,
-        RenderGlyphParams, RenderImage, RenderSvgParams, RequestFrameOptions, ScaledPixels,
-        SharedString, StatefulInteractiveElement as _, Styled, TestAppContext, ThermalState,
-        TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline, UnderlineStyle, Window,
-        WindowAppearance, WindowBounds, WindowOptions, canvas, div, hsla, point,
-        prelude::FluentBuilder as _, px, size,
+        MouseUpEvent, ParentElement, Pixels, PlatformAtlas as _, PlatformInput, Point,
+        PresentStatus, Render, RenderGlyphParams, RenderImage, RenderSvgParams,
+        RequestFrameOptions, ScaledPixels, SharedString, StatefulInteractiveElement as _, Styled,
+        TestAppContext, ThermalState, TouchDragEvent, TouchEvent, TouchId, TouchPhase, Underline,
+        UnderlineStyle, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions,
+        WindowVisibility, canvas, div, hsla, point, prelude::FluentBuilder as _, px, size,
     };
 
     #[gpui::test]
@@ -12510,6 +12553,184 @@ mod tests {
             .map(|_| image::Frame::new(image::RgbaImage::new(width, height)))
             .collect::<SmallVec<[image::Frame; 1]>>();
         Arc::new(RenderImage::new(frames))
+    }
+    fn open_hidden_window(cx: &mut TestAppContext) -> WindowHandle<crate::Empty> {
+        cx.app
+            .borrow_mut()
+            .open_window_sync(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| crate::Empty),
+            )
+            .expect("open hidden test window")
+    }
+
+    #[gpui::test]
+    fn test_show_window_reveals_after_the_next_frame_is_presented(cx: &mut TestAppContext) {
+        let window = open_hidden_window(cx);
+        let test_window = cx.test_window(window.into());
+        assert_eq!(test_window.visibility(), WindowVisibility::Hidden);
+
+        window
+            .update(cx, |_, window, _| window.show_window(true))
+            .expect("request reveal");
+        assert!(
+            test_window.shown_focus_requests().is_empty(),
+            "a requested reveal must wait for a presented frame"
+        );
+
+        test_window.set_present_status(PresentStatus::Skipped);
+        window
+            .update(cx, |_, window, _| window.present())
+            .expect("skip presentation");
+        assert!(
+            test_window.shown_focus_requests().is_empty(),
+            "a skipped presentation must not reveal the window"
+        );
+
+        test_window.set_present_status(PresentStatus::Failed);
+        window
+            .update(cx, |_, window, _| window.present())
+            .expect("fail presentation");
+        assert!(
+            test_window.shown_focus_requests().is_empty(),
+            "a failed presentation must not reveal the window"
+        );
+
+        test_window.set_present_status(PresentStatus::Presented);
+        window
+            .update(cx, |_, window, _| window.present())
+            .expect("present");
+        assert_eq!(test_window.shown_focus_requests(), [true]);
+        assert_eq!(test_window.visibility(), WindowVisibility::Visible);
+
+        window
+            .update(cx, |_, window, _| window.present())
+            .expect("present again");
+        assert_eq!(
+            test_window.shown_focus_requests(),
+            [true],
+            "revealing happens once per request"
+        );
+    }
+
+    #[gpui::test]
+    fn test_show_window_without_focus_reveals_without_activating(cx: &mut TestAppContext) {
+        let window = open_hidden_window(cx);
+        let test_window = cx.test_window(window.into());
+
+        window
+            .update(cx, |_, window, _| window.show_window(false))
+            .expect("request reveal");
+        window
+            .update(cx, |_, window, _| window.present())
+            .expect("present");
+
+        assert_eq!(test_window.shown_focus_requests(), [false]);
+        assert_eq!(
+            test_window.activate_count(),
+            0,
+            "revealing without focus must not activate the window"
+        );
+    }
+
+    #[gpui::test]
+    fn test_hide_window_cancels_a_pending_reveal(cx: &mut TestAppContext) {
+        let window = open_hidden_window(cx);
+        let test_window = cx.test_window(window.into());
+
+        window
+            .update(cx, |_, window, _| {
+                window.show_window(true);
+                window.hide_window();
+            })
+            .expect("request and cancel reveal");
+        assert_eq!(test_window.hide_count(), 1);
+
+        window
+            .update(cx, |_, window, _| window.present())
+            .expect("present");
+        assert!(
+            test_window.shown_focus_requests().is_empty(),
+            "a cancelled reveal must not survive the next presented frame"
+        );
+    }
+
+    #[gpui::test]
+    fn test_activation_does_not_consume_a_pending_reveal(cx: &mut TestAppContext) {
+        let window = open_hidden_window(cx);
+        let test_window = cx.test_window(window.into());
+
+        window
+            .update(cx, |_, window, _| {
+                window.show_window(true);
+                window.activate_window();
+            })
+            .expect("request reveal and activation");
+        assert!(
+            test_window.shown_focus_requests().is_empty(),
+            "activation on its own must not show the window"
+        );
+
+        window
+            .update(cx, |_, window, _| window.present())
+            .expect("present");
+        assert_eq!(
+            test_window.shown_focus_requests(),
+            [true],
+            "the reveal request outlives an activation"
+        );
+    }
+
+    #[gpui::test]
+    fn test_set_bounds_moves_and_resizes_in_one_notification(cx: &mut TestAppContext) {
+        let window = open_hidden_window(cx);
+        let mut test_window = cx.test_window(window.into());
+        let bounds = gpui::bounds(
+            gpui::point(px(20.), px(30.)),
+            gpui::size(px(300.), px(200.)),
+        );
+
+        // Drive the platform side from outside an update, like a native window
+        // reporting a new geometry between frames.
+        test_window.set_bounds(bounds);
+
+        let (viewport_size, window_bounds) = window
+            .update(cx, |_, window, _| (window.viewport_size(), window.bounds()))
+            .expect("read window bounds");
+        assert_eq!(test_window.bounds(), bounds);
+        assert_eq!(
+            viewport_size, bounds.size,
+            "the resize callback must deliver the new size to GPUI"
+        );
+        assert_eq!(window_bounds, bounds);
+    }
+
+    #[gpui::test]
+    fn test_start_window_move_asks_the_platform_once_per_gesture(cx: &mut TestAppContext) {
+        let window = open_hidden_window(cx);
+        let test_window = cx.test_window(window.into());
+
+        window
+            .update(cx, |_, window, _| window.start_window_move())
+            .expect("start a window move");
+        assert_eq!(
+            test_window.start_window_move_count(),
+            1,
+            "a mouse-down gesture enters the platform move loop exactly once"
+        );
+
+        window
+            .update(cx, |_, window, _| window.start_window_move())
+            .expect("start a second window move");
+        assert_eq!(
+            test_window.start_window_move_count(),
+            2,
+            "the next gesture starts its own move"
+        );
     }
 }
 

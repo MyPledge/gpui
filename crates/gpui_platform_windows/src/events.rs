@@ -30,6 +30,7 @@ pub(crate) const WM_GPUI_KEYBOARD_LAYOUT_CHANGED: u32 = WM_GPUI_FORCE_UPDATE_WIN
 pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_GPUI_KEYBOARD_LAYOUT_CHANGED + 1;
 pub(crate) const WM_GPUI_PRESENTABILITY_CHANGED: u32 = WM_GPUI_GPU_DEVICE_LOST + 1;
 pub(crate) const WM_GPUI_START_EXTERNAL_DRAG: u32 = WM_GPUI_PRESENTABILITY_CHANGED + 1;
+pub(crate) const WM_GPUI_START_WINDOW_MOVE: u32 = WM_GPUI_START_EXTERNAL_DRAG + 1;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 
@@ -163,7 +164,8 @@ impl WindowsWindowInner {
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_FORCE_UPDATE_WINDOW
-            | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
+            | WM_GPUI_START_EXTERNAL_DRAG
+            | WM_GPUI_START_WINDOW_MOVE => self.handle_gpui_events(handle, msg, wparam, lparam),
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
@@ -202,10 +204,17 @@ impl WindowsWindowInner {
                 )?);
             }
         }
-        if let Some(mut callback) = self.state.callbacks.moved.take() {
-            callback();
-            self.state.callbacks.moved.set(Some(callback));
-        }
+        // `WM_MOVE` can also arrive from inside `SetWindowPos`; report it after
+        // the window procedure returns, like the other deferred callbacks.
+        let this = self.clone();
+        self.executor
+            .spawn(async move {
+                if let Some(mut callback) = this.state.callbacks.moved.take() {
+                    callback();
+                    this.state.callbacks.moved.set(Some(callback));
+                }
+            })
+            .detach();
         Some(0)
     }
 
@@ -258,7 +267,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_size_change(
-        &self,
+        self: &Rc<Self>,
         device_size: Size<DevicePixels>,
         scale_factor: f32,
         should_resize_renderer: bool,
@@ -269,10 +278,18 @@ impl WindowsWindowInner {
         if should_resize_renderer {
             self.state.renderer.borrow_mut().resize(device_size);
         }
-        if let Some(mut callback) = self.state.callbacks.resize.take() {
-            callback(new_logical_size, scale_factor);
-            self.state.callbacks.resize.set(Some(callback));
-        }
+        // Windows delivers `WM_SIZE` from inside `SetWindowPos` and during modal
+        // resize loops, which can re-enter the window procedure while GPUI is
+        // updating. Report the new geometry after the notification returns.
+        let this = self.clone();
+        self.executor
+            .spawn(async move {
+                if let Some(mut callback) = this.state.callbacks.resize.take() {
+                    callback(new_logical_size, scale_factor);
+                    this.state.callbacks.resize.set(Some(callback));
+                }
+            })
+            .detach();
     }
 
     fn handle_size_move_loop(&self, handle: HWND) -> Option<isize> {
@@ -910,7 +927,7 @@ impl WindowsWindowInner {
     }
 
     fn handle_dpi_changed_msg(
-        &self,
+        self: &Rc<Self>,
         handle: HWND,
         wparam: WPARAM,
         lparam: LPARAM,
@@ -1429,12 +1446,33 @@ impl WindowsWindowInner {
         }
         match message {
             WM_GPUI_CURSOR_STYLE_CHANGED => self.handle_cursor_changed(lparam),
-            WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
+            WM_GPUI_FORCE_UPDATE_WINDOW => {
+                self.state.frame_wake_pending.set(false);
+                self.draw_window(handle, true)
+            }
             #[cfg(feature = "d3d11")]
             WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
+            WM_GPUI_START_WINDOW_MOVE => self.handle_start_window_move(handle),
             _ => unreachable!(),
         }
+    }
+
+    /// Starts the OS move loop for a drag that began as a client-area press.
+    ///
+    /// This arrives as its own posted message rather than being called from the
+    /// mouse-down dispatch, so the modal loop's `WM_TIMER` pumping cannot
+    /// re-enter GPUI while an input callback still borrows the app.
+    fn handle_start_window_move(&self, handle: HWND) -> Option<isize> {
+        let mut cursor = POINT::default();
+        // SAFETY: `cursor` is a valid out-parameter for this call.
+        unsafe { GetCursorPos(&mut cursor).log_err() };
+        let lparam = LPARAM(((cursor.y as isize) << 16) | (cursor.x as isize & 0xFFFF));
+        // SAFETY: `handle` is this window and the message carries no pointers.
+        unsafe { ReleaseCapture().log_err() };
+        // SAFETY: `handle` is this window and the message carries no pointers.
+        unsafe { DefWindowProcW(handle, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), lparam) };
+        Some(0)
     }
 
     fn handle_start_external_drag(self: &Rc<Self>, handle: HWND) -> Option<isize> {

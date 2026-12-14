@@ -79,6 +79,10 @@ pub struct WindowsWindowState {
     /// and when a forced render was requested while another draw was in
     /// progress and had to be deferred.
     pub force_render_pending: Cell<bool>,
+    /// Set when a platform frame wake has been posted but not yet handled, so a
+    /// burst of wakes coalesces into one forced update instead of flooding the
+    /// message queue that also carries the reveal itself.
+    pub(crate) frame_wake_pending: Cell<bool>,
 
     pub click_state: ClickState,
     pub current_cursor: Cell<Option<HCURSOR>>,
@@ -194,6 +198,7 @@ impl WindowsWindowState {
             last_visibility: Cell::new(None),
             renderer: RefCell::new(renderer),
             force_render_pending: Cell::new(false),
+            frame_wake_pending: Cell::new(false),
             click_state,
             current_cursor: Cell::new(current_cursor),
             cursor_visible,
@@ -381,10 +386,12 @@ impl WindowsWindowInner {
             .detach();
     }
 
+    /// Requests the first frame of a window created visible. The window is
+    /// revealed by [`Self::present`] once that frame reaches the display.
     fn show_initially(&self) {
-        let Some(show) = self.state.pending_show.take() else {
+        if self.state.pending_show.get().is_none() {
             return;
-        };
+        }
         if let Some(mut request_frame) = self.state.callbacks.request_frame.take() {
             request_frame(RequestFrameOptions {
                 require_presentation: true,
@@ -392,14 +399,33 @@ impl WindowsWindowInner {
             });
             self.state.callbacks.request_frame.set(Some(request_frame));
         }
+    }
+
+    /// Shows the window in the state it was created in, once a presented frame
+    /// has established its contents.
+    ///
+    /// `SW_SHOWNOACTIVATE` would restore a maximized window, so both creation
+    /// states use their own command here.
+    fn reveal_after_present(&self) {
+        let Some(show) = self.state.pending_show.take() else {
+            return;
+        };
         unsafe {
-            let _ = ShowWindow(self.hwnd, show);
+            ShowWindowAsync(self.hwnd, show).ok().log_err();
         }
     }
 
     pub(crate) fn system_settings(&self) -> &WindowsSystemSettings {
         &self.system_settings
     }
+}
+
+/// The `ShowWindow` command that shows a window with the requested focus intent.
+///
+/// `SW_SHOWNOACTIVATE` is deliberately not used: it restores a maximized window
+/// instead of showing it in the state it was created in.
+fn show_command_for(focus: bool) -> SHOW_WINDOW_CMD {
+    if focus { SW_SHOW } else { SW_SHOWNA }
 }
 
 #[derive(Default)]
@@ -627,16 +653,12 @@ impl WindowsWindow {
         }
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
-        let show = if params.show && !params.focus {
-            SW_SHOWNA
-        } else {
-            SW_SHOW
-        };
-        this.state.pending_show.set(Some(show));
-
         if params.show {
+            let show = if params.focus { SW_SHOW } else { SW_SHOWNA };
+            this.state.pending_show.set(Some(show));
+
             // Presenting the first frame and `ShowWindow` both need `App` to be
-            // free, so show the window once the caller has returned.
+            // free, so request the frame once the caller has returned.
             let window = this.clone();
             this.executor
                 .spawn(async move { window.show_initially() })
@@ -644,6 +666,21 @@ impl WindowsWindow {
         }
 
         Ok(Self { inner: this })
+    }
+
+    /// Recomputes the client-to-window frame offset from the window's current
+    /// styles. Apps can change decorations after creation (for example to go
+    /// borderless), and a stale offset would make `set_bounds` resize the wrong
+    /// rectangle.
+    fn refresh_frame_offset(&self, hwnd: HWND) {
+        let dpi = unsafe { GetDpiForWindow(hwnd) };
+        if let Err(error) = self
+            .state
+            .border_offset
+            .update(hwnd, dpi, self.inner.hide_title_bar)
+        {
+            log::warn!("could not refresh the window frame offset: {error:#}");
+        }
     }
 }
 
@@ -718,6 +755,10 @@ impl PlatformWindow for WindowsWindow {
 
     fn resize(&mut self, size: Size<Pixels>) {
         let hwnd = self.inner.hwnd;
+        // The app may have stripped the native frame after creation, which
+        // leaves the cached border offset stale. Recompute it from the live
+        // styles so the client rectangle maps to the requested outer size.
+        self.refresh_frame_offset(hwnd);
         let bounds = gpui::bounds(self.bounds().origin, size).to_device_pixels(self.scale_factor());
         let rect = calculate_window_rect(bounds, &self.state.border_offset);
 
@@ -735,6 +776,35 @@ impl PlatformWindow for WindowsWindow {
                         SWP_NOMOVE,
                     )
                     .context("unable to set window content size")
+                    .log_err();
+                }
+            })
+            .detach();
+    }
+
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>) {
+        let hwnd = self.inner.hwnd;
+        // See `resize`: recreate the border offset from the current styles so a
+        // window that became borderless still maps bounds to exact pixels.
+        self.refresh_frame_offset(hwnd);
+        let device_bounds = bounds.to_device_pixels(self.scale_factor());
+        let rect = calculate_window_rect(device_bounds, &self.state.border_offset);
+
+        // Move and resize in one call so one geometry notification reaches GPUI.
+        self.inner
+            .executor
+            .spawn(async move {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .context("unable to set window bounds")
                     .log_err();
                 }
             })
@@ -878,13 +948,16 @@ impl PlatformWindow for WindowsWindow {
 
     fn activate(&self) {
         let hwnd = self.inner.hwnd;
-        let this = self.inner.clone();
         self.inner
             .executor
             .spawn(async move {
-                this.show_initially();
-
                 unsafe {
+                    // Activation never reveals a hidden window; revealing is
+                    // owned by `present` so the first visible frame is complete.
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        return;
+                    }
+
                     // If the window is minimized, restore it.
                     if IsIconic(hwnd).as_bool() {
                         ShowWindowAsync(hwnd, SW_RESTORE).ok().log_err();
@@ -1111,12 +1184,94 @@ impl PlatformWindow for WindowsWindow {
             .set(Some(callback));
     }
 
+    fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
+        // Hidden windows receive neither paint nor vsync callbacks, so a frame
+        // request made while the window is hidden (such as the one
+        // `Window::show_window` issues before the first presentation) has no
+        // way to reach the window procedure. Posting the force-update message
+        // works for hidden and visible windows alike: the handler draws and
+        // presents, and presenting reveals the window.
+        let hwnd = self.hwnd;
+        let validation_number = self.validation_number;
+        let inner = self.inner.clone();
+        Some(Rc::new(move || {
+            if inner.state.frame_wake_pending.get() {
+                return;
+            }
+            inner.state.frame_wake_pending.set(true);
+            // SAFETY: `hwnd` is this window's handle, and the message carries no pointers.
+            let posted = unsafe {
+                PostMessageW(
+                    Some(hwnd),
+                    WM_GPUI_FORCE_UPDATE_WINDOW,
+                    WPARAM(validation_number),
+                    LPARAM(0),
+                )
+            };
+            if posted.is_err() {
+                inner.state.frame_wake_pending.set(false);
+                posted.log_err();
+            }
+        }))
+    }
+
     fn draw(&self, scene: &Scene) {
         self.state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
             .log_err();
+    }
+
+    fn present(&self, scene: &Scene) -> PresentStatus {
+        let mut renderer = self.state.renderer.borrow_mut();
+        if renderer.is_skipping_draws() {
+            return PresentStatus::Skipped;
+        }
+        match renderer.draw(scene, self.state.background_appearance.get()) {
+            Ok(()) => {
+                drop(renderer);
+                self.reveal_after_present();
+                PresentStatus::Presented
+            }
+            Err(error) => {
+                Err::<(), _>(error).log_err();
+                PresentStatus::Failed
+            }
+        }
+    }
+
+    fn show(&self, focus: bool) {
+        self.state.pending_show.set(None);
+        unsafe {
+            ShowWindowAsync(self.hwnd, show_command_for(focus))
+                .ok()
+                .log_err();
+        }
+    }
+
+    fn hide(&self) {
+        self.state.pending_show.set(None);
+        unsafe {
+            ShowWindowAsync(self.hwnd, SW_HIDE).ok().log_err();
+        }
+    }
+
+    fn start_window_move(&self) {
+        // `WM_GPUI_START_WINDOW_MOVE` is handled by entering the OS modal move
+        // loop. Posting keeps the loop out of the window procedure that
+        // dispatched the mouse-down, so the press that asked for the move
+        // finishes first.
+        // SAFETY: `self.hwnd` is this window's handle and the message carries no pointers.
+        unsafe {
+            PostMessageW(
+                Some(self.hwnd),
+                WM_GPUI_START_WINDOW_MOVE,
+                WPARAM(self.validation_number),
+                LPARAM(0),
+            )
+        }
+        .log_err();
     }
 
     #[cfg(feature = "test-support")]
@@ -1919,7 +2074,7 @@ fn is_cloaked(hwnd: HWND) -> bool {
 mod tests {
     use super::{
         ClickState, WindowBorderOffset, calculate_client_rect, calculate_window_rect,
-        drop_files_global,
+        drop_files_global, show_command_for,
     };
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
@@ -1950,6 +2105,14 @@ mod tests {
         assert_eq!(border(16, 8, 8, 0).sides(), (8, 0, 8, 8));
         // Offsets outside the frame are clamped instead of producing negative sides.
         assert_eq!(border(16, 8, 20, -3).sides(), (16, 0, 0, 8));
+    }
+
+    #[test]
+    fn test_show_commands_follow_the_focus_request() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWNA};
+
+        assert_eq!(show_command_for(true).0, SW_SHOW.0);
+        assert_eq!(show_command_for(false).0, SW_SHOWNA.0);
     }
 
     #[test]

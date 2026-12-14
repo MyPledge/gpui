@@ -2,7 +2,7 @@ use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
     HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
     PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
+    PresentStatus, PromptButton, RequestFrameOptions, Scene, Size, TestDisplay, TestPlatform,
     TextInputConfiguration, TextInputStateChange, WindowAppearance, WindowBackgroundAppearance,
     WindowBounds, WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
 };
@@ -43,6 +43,13 @@ pub(crate) struct TestWindowState {
     active_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     visibility: WindowVisibility,
     visibility_callback: Option<Box<dyn FnMut(WindowVisibility)>>,
+    present_status: PresentStatus,
+    /// The focus argument of every `show` call, in order.
+    shown_focus_requests: Vec<bool>,
+    hide_count: usize,
+    activate_count: usize,
+    /// How many times the application asked the platform to start a window move.
+    start_window_move_count: usize,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     visual_viewport: Option<Bounds<Pixels>>,
@@ -136,8 +143,17 @@ impl TestWindow {
             hit_test_window_control_callback: None,
             input_callback: None,
             active_status_change_callback: None,
-            visibility: WindowVisibility::Visible,
+            visibility: if params.show {
+                WindowVisibility::Visible
+            } else {
+                WindowVisibility::Hidden
+            },
             visibility_callback: None,
+            present_status: PresentStatus::Presented,
+            shown_focus_requests: Vec::new(),
+            hide_count: 0,
+            activate_count: 0,
+            start_window_move_count: 0,
             hover_status_change_callback: None,
             resize_callback: None,
             visual_viewport: None,
@@ -210,6 +226,36 @@ impl TestWindow {
             callback(visibility);
             self.0.lock().visibility_callback = Some(callback);
         }
+    }
+
+    /// Sets the status the next `present` call reports.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_present_status(&self, status: PresentStatus) {
+        self.0.lock().present_status = status;
+    }
+
+    /// The focus argument of every `show` call, in order.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn shown_focus_requests(&self) -> Vec<bool> {
+        self.0.lock().shown_focus_requests.clone()
+    }
+
+    /// How many times `hide` was called.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn hide_count(&self) -> usize {
+        self.0.lock().hide_count
+    }
+
+    /// How many times `activate` was called.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn activate_count(&self) -> usize {
+        self.0.lock().activate_count
+    }
+
+    /// How many times the application asked for a window move.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn start_window_move_count(&self) -> usize {
+        self.0.lock().start_window_move_count
     }
 
     /// Moves the window to the display with the given ID.
@@ -452,6 +498,18 @@ impl PlatformWindow for TestWindow {
         lock.bounds.size = size;
     }
 
+    fn set_bounds(&mut self, bounds: Bounds<Pixels>) {
+        let scale_factor = self.scale_factor();
+        let mut lock = self.0.lock();
+        lock.bounds = bounds;
+        let Some(mut callback) = lock.resize_callback.take() else {
+            return;
+        };
+        drop(lock);
+        callback(bounds.size, scale_factor);
+        self.0.lock().resize_callback = Some(callback);
+    }
+
     fn scale_factor(&self) -> f32 {
         self.0.lock().scale_factor
     }
@@ -510,6 +568,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn activate(&self) {
+        self.0.lock().activate_count += 1;
         self.0
             .lock()
             .platform
@@ -719,6 +778,25 @@ impl PlatformWindow for TestWindow {
         }
     }
 
+    fn present(&self, scene: &Scene) -> PresentStatus {
+        let status = self.0.lock().present_status;
+        match status {
+            PresentStatus::Presented | PresentStatus::Skipped => self.draw(scene),
+            PresentStatus::Failed => {}
+        }
+        status
+    }
+
+    fn show(&self, focus: bool) {
+        self.0.lock().shown_focus_requests.push(focus);
+        self.simulate_visibility_change(WindowVisibility::Visible);
+    }
+
+    fn hide(&self) {
+        self.0.lock().hide_count += 1;
+        self.simulate_visibility_change(WindowVisibility::Hidden);
+    }
+
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {
         self.0.lock().sprite_atlas.clone()
     }
@@ -750,7 +828,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn start_window_move(&self) {
-        unimplemented!()
+        self.0.lock().start_window_move_count += 1;
     }
 
     fn can_start_external_drag(&self) -> bool {

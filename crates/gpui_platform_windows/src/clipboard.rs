@@ -19,8 +19,20 @@ use windows::Win32::{
 use windows::core::{Owned, PCWSTR};
 
 use gpui::{
-    ClipboardEntry, ClipboardItem, ClipboardString, ExternalPaths, Image, ImageFormat, hash,
+    ClipboardEntry, ClipboardItem, ClipboardString, ClipboardWriteError, ExternalPaths, Image,
+    ImageFormat, hash,
 };
+
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// Test-only injection points: the clipboard tests need to observe a refused
+/// open and a refused write without racing a real application for the
+/// clipboard.
+#[cfg(test)]
+static INJECT_OPEN_FAILURES: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static INJECT_WRITE_FAILURE: AtomicBool = AtomicBool::new(false);
 
 const DRAGDROP_GET_FILES_COUNT: u32 = 0xFFFFFFFF;
 
@@ -68,9 +80,26 @@ fn get_clipboard_data(format: u32) -> Option<LockedGlobal> {
 }
 
 pub(crate) fn write_to_clipboard(item: ClipboardItem) {
-    let Some(_clip) = ClipboardGuard::open() else {
-        return;
-    };
+    if let Err(error) = try_write_to_clipboard(item) {
+        log::error!("Failed to write to clipboard: {error}");
+    }
+}
+
+/// Writes the item and reports whether Windows accepted the whole write.
+///
+/// A busy clipboard is retried briefly before failing: `WM_RENDERFORMAT`
+/// handoffs and other applications poll the clipboard, so a single refused
+/// `OpenClipboard` is usually transient. The retry is bounded so a caller that
+/// keeps the user's text can report the failure promptly.
+pub(crate) fn try_write_to_clipboard(item: ClipboardItem) -> Result<(), ClipboardWriteError> {
+    let _clip = ClipboardGuard::open_for_write()?;
+
+    #[cfg(test)]
+    if INJECT_WRITE_FAILURE.swap(false, Ordering::SeqCst) {
+        return Err(ClipboardWriteError::Denied(
+            "injected write failure".to_string(),
+        ));
+    }
 
     let result: Result<()> = (|| {
         unsafe { EmptyClipboard()? };
@@ -84,13 +113,11 @@ pub(crate) fn write_to_clipboard(item: ClipboardItem) {
         Ok(())
     })();
 
-    if let Err(e) = result {
-        log::error!("Failed to write to clipboard: {e}");
-    }
+    result.map_err(|error| ClipboardWriteError::Denied(error.to_string()))
 }
 
 pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
-    let _clip = ClipboardGuard::open()?;
+    let _clip = ClipboardGuard::open_with_retry()?;
 
     let mut entries = Vec::new();
     let mut have_text = false;
@@ -354,6 +381,62 @@ impl ClipboardGuard {
             }
         }
     }
+
+    /// Opens the clipboard for reading, retrying a clipboard another
+    /// application is holding for a moment. A single refused open is usually
+    /// transient while a `WM_RENDERFORMAT` handoff completes.
+    fn open_with_retry() -> Option<Self> {
+        const ATTEMPTS: usize = 4;
+        for attempt in 0..ATTEMPTS {
+            if let Some(guard) = Self::open() {
+                return Some(guard);
+            }
+            if attempt + 1 < ATTEMPTS {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        None
+    }
+
+    /// Opens the clipboard for writing, retrying a busy clipboard briefly.
+    fn open_for_write() -> Result<Self, ClipboardWriteError> {
+        const ATTEMPTS: usize = 4;
+        let mut error = None;
+        #[cfg(test)]
+        let mut injected = false;
+        for attempt in 0..ATTEMPTS {
+            #[cfg(test)]
+            if INJECT_OPEN_FAILURES.load(Ordering::SeqCst) > 0 {
+                INJECT_OPEN_FAILURES.fetch_sub(1, Ordering::SeqCst);
+                injected = true;
+                if attempt + 1 < ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                continue;
+            }
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Ok(Self),
+                Err(e) => {
+                    error = Some(e);
+                    if attempt + 1 < ATTEMPTS {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        Err(ClipboardWriteError::Busy(match error {
+            Some(error) => error.to_string(),
+            None => {
+                #[cfg(test)]
+                if injected {
+                    return Err(ClipboardWriteError::Busy(
+                        "injected open failure".to_string(),
+                    ));
+                }
+                "the clipboard did not open".to_string()
+            }
+        }))
+    }
 }
 
 impl Drop for ClipboardGuard {
@@ -395,8 +478,80 @@ impl Drop for LockedGlobal {
     }
 }
 
+/// The desktop shares one clipboard; another application (a clipboard manager,
+/// a browser, or a `WM_RENDERFORMAT` handoff) can hold it for a moment. Tests
+/// retry instead of treating one refused open as a broken read.
+#[cfg(test)]
+fn open_clipboard_for_test() -> Option<ClipboardGuard> {
+    for _ in 0..50 {
+        if let Some(guard) = ClipboardGuard::open() {
+            return Some(guard);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    None
+}
+
 #[cfg(test)]
 pub(crate) fn read_raw_clipboard_text() -> Option<String> {
-    let _clip = ClipboardGuard::open()?;
+    let _clip = open_clipboard_for_test()?;
     get_clipboard_string(CF_UNICODETEXT.0 as u32)
+}
+
+/// Take the process-wide clipboard turn for a test. Every test that reads or
+/// writes the clipboard through the OS holds this guard, because the clipboard
+/// is shared with the rest of the desktop. Failures inject state; clear it so a
+/// panicking test cannot leak an injection into the next one.
+#[cfg(test)]
+pub(crate) fn clipboard_test_turn() -> std::sync::MutexGuard<'static, ()> {
+    use std::sync::Mutex;
+
+    static CLIPBOARD_TESTS: Mutex<()> = Mutex::new(());
+    let guard = CLIPBOARD_TESTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    INJECT_OPEN_FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
+    INJECT_WRITE_FAILURE.store(false, std::sync::atomic::Ordering::SeqCst);
+    guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_write_keeps_the_previous_contents() {
+        let _turn = clipboard_test_turn();
+        try_write_to_clipboard(ClipboardItem::new_string("keep".to_string()))
+            .expect("write the baseline");
+
+        INJECT_WRITE_FAILURE.store(true, std::sync::atomic::Ordering::SeqCst);
+        let error = try_write_to_clipboard(ClipboardItem::new_string("lost".to_string()))
+            .expect_err("the injected write must fail");
+        assert!(matches!(error, ClipboardWriteError::Denied(_)), "{error}");
+        assert_eq!(read_raw_clipboard_text().as_deref(), Some("keep"));
+
+        try_write_to_clipboard(ClipboardItem::new_string("retried".to_string()))
+            .expect("a later write succeeds");
+        assert_eq!(read_raw_clipboard_text().as_deref(), Some("retried"));
+    }
+
+    /// A refused open is retried for the life of one write and then reported as
+    /// busy. Real contention (another process holding the clipboard for a
+    /// while) cannot be staged reliably inside the test process, so the seam
+    /// holds refusals for a bounded window instead; the error mapping and the
+    /// retry budget are the behavior under test.
+    #[test]
+    fn a_busy_clipboard_rejects_the_write_until_it_is_released() {
+        let _turn = clipboard_test_turn();
+        INJECT_OPEN_FAILURES.store(100, std::sync::atomic::Ordering::SeqCst);
+        let error = try_write_to_clipboard(ClipboardItem::new_string("blocked".to_string()))
+            .expect_err("a busy clipboard must reject the write");
+        assert!(matches!(error, ClipboardWriteError::Busy(_)), "{error}");
+
+        INJECT_OPEN_FAILURES.store(0, std::sync::atomic::Ordering::SeqCst);
+        try_write_to_clipboard(ClipboardItem::new_string("released".to_string()))
+            .expect("the released clipboard accepts the write");
+        assert_eq!(read_raw_clipboard_text().as_deref(), Some("released"));
+    }
 }
