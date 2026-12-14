@@ -212,6 +212,38 @@ impl WindowInvalidator {
         dirty: bool,
         #[cfg(feature = "profiler")] now: impl FnOnce() -> Instant,
     ) {
+        self.set_dirty_internal(
+            dirty,
+            true,
+            #[cfg(feature = "profiler")]
+            now,
+        );
+    }
+
+    /// Marks the window dirty without waking the platform's frame source.
+    ///
+    /// Use this when a frame request is already being served and will draw in
+    /// the same request. Waking the platform here would schedule a redundant
+    /// frame request.
+    pub(crate) fn set_dirty_without_waking(
+        &self,
+        dirty: bool,
+        #[cfg(feature = "profiler")] now: impl FnOnce() -> Instant,
+    ) {
+        self.set_dirty_internal(
+            dirty,
+            false,
+            #[cfg(feature = "profiler")]
+            now,
+        );
+    }
+
+    fn set_dirty_internal(
+        &self,
+        dirty: bool,
+        wake_platform: bool,
+        #[cfg(feature = "profiler")] now: impl FnOnce() -> Instant,
+    ) {
         let mut inner = self.inner.borrow_mut();
         let became_dirty = dirty && !inner.dirty;
         inner.dirty = dirty;
@@ -220,7 +252,9 @@ impl WindowInvalidator {
         }
         #[cfg(feature = "profiler")]
         let dirty_at = dirty.then(|| Self::record_frame_dirty(&mut inner, now));
-        let waker = became_dirty.then(|| inner.platform_waker.clone()).flatten();
+        let waker = (wake_platform && became_dirty)
+            .then(|| inner.platform_waker.clone())
+            .flatten();
         #[cfg(feature = "profiler")]
         let window_id = inner.window_id;
         drop(inner);
@@ -2399,7 +2433,21 @@ impl Window {
                                 if force_render {
                                     // Bypass cached view reuse so we don't replay stale
                                     // atlas tile references after a GPU device recovery.
-                                    window.refresh();
+                                    // This request will draw in this same call, so mark
+                                    // the window dirty without waking the platform for
+                                    // another forced frame. A paint may have already
+                                    // consumed the preceding invalidation; waking here
+                                    // would make the next forced request dirty the
+                                    // window again and repeat indefinitely, starving
+                                    // the modal move loop's timer and move messages.
+                                    if window.invalidator.not_drawing() {
+                                        window.refreshing = true;
+                                        window.invalidator.set_dirty_without_waking(
+                                            true,
+                                            #[cfg(feature = "profiler")]
+                                            || window.window_profiler.now(),
+                                        );
+                                    }
                                 }
                                 let arena_clear_needed = window.draw(cx);
                                 window.advance_scene_animations(cx);
@@ -10271,6 +10319,29 @@ mod tests {
         assert!(
             test_window.frame_wake_count() > baseline,
             "scheduling a next-frame callback in an idle window must wake the frame source"
+        );
+    }
+
+    /// A forced render is served by the frame request currently being handled.
+    /// It must not wake the platform for another frame: when a paint has already
+    /// consumed the preceding invalidation, that wake would make the next forced
+    /// request mark the window dirty again and repeat indefinitely.
+    #[gpui::test]
+    fn test_forced_frame_request_does_not_wake_another_frame(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let test_window = cx.test_window(window.into());
+        test_window.simulate_active_status_change(true);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+
+        let baseline = test_window.frame_wake_count();
+        test_window.simulate_frame_request(RequestFrameOptions {
+            force_render: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            test_window.frame_wake_count(),
+            baseline,
+            "serving a forced frame must not schedule another frame wake"
         );
     }
 
