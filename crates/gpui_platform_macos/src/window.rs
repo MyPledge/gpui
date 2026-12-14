@@ -2836,6 +2836,8 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
             CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
             CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
             CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
+            // AppKit has no public four-way move cursor; use the open hand as the closest match.
+            CursorStyle::Move => msg_send![class!(NSCursor), openHandCursor],
             CursorStyle::ResizeLeftRight => msg_send![class!(NSCursor), resizeLeftRightCursor],
             CursorStyle::ResizeUpDown => msg_send![class!(NSCursor), resizeUpDownCursor],
             CursorStyle::ResizeLeft => msg_send![class!(NSCursor), resizeLeftCursor],

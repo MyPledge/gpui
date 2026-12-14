@@ -49,6 +49,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Add `CursorStyle::Move`, a four-way move cursor. The Windows backend maps it to `IDC_SIZEALL`, the web backend to `move`, X11 to `move`/`fleur`/`all-scroll`, Wayland to `Shape::Move`, and macOS uses its open-hand cursor as a fallback because AppKit has no public four-way move cursor.
 - gpui: Add `App::try_write_to_clipboard` and `Platform::try_write_to_clipboard`, which report why a clipboard write failed through the new `ClipboardWriteError`; `App::write_to_clipboard` keeps its signature and logs the reported error.
 - gpui: Add `Window::show_window(focus)` and `Window::hide_window()`, plus `PresentStatus` and the `PlatformWindow::present`, `show` and `hide` methods. `show_window` reveals a window through the platform only after a frame has been presented successfully, and `hide_window` cancels a reveal that has not happened yet. Backends that don't override `present` keep the previous behavior: drawing reveals the window.
 - gpui: Add `Window::set_bounds` and `PlatformWindow::set_bounds`, which set a window's client area origin and size in one call. Backends that can move their windows apply both in one step; others keep the origin and only resize.

@@ -3299,6 +3299,10 @@ pub enum CursorStyle {
     /// corresponds to the CSS cursor value `pointer`
     PointingHand,
 
+    /// A four-way move cursor
+    /// corresponds to the CSS cursor value `move`
+    Move,
+
     /// A resize left cursor
     /// corresponds to the CSS cursor value `w-resize`
     ResizeLeft,
