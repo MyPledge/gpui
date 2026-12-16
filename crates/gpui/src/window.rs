@@ -4756,13 +4756,22 @@ impl Window {
                     self.layout_engine.as_mut().unwrap().clear_layout_cache();
                 }
                 self.viewport_size = content_size;
-                let mut fitted_root_size = content_size;
-                #[cfg(any(feature = "inspector", debug_assertions))]
-                if self.inspector.is_some() {
-                    fitted_root_size.width =
-                        (fitted_root_size.width - _inspector_width).max(px(0.0));
-                }
-                root_size = fitted_root_size;
+                root_size = {
+                    #[cfg(any(feature = "inspector", debug_assertions))]
+                    {
+                        if self.inspector.is_some() {
+                            let mut size = content_size;
+                            size.width = (size.width - _inspector_width).max(px(0.0));
+                            size
+                        } else {
+                            content_size
+                        }
+                    }
+                    #[cfg(not(any(feature = "inspector", debug_assertions)))]
+                    {
+                        content_size
+                    }
+                };
                 let bounds = Bounds::new(proposed_bounds.origin, content_size);
                 self.content_fit_committed = Some(CommittedContentFit {
                     bounds,
