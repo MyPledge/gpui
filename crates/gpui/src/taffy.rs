@@ -406,6 +406,26 @@ impl TaffyLayoutEngine {
         self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
     }
 
+    /// Pins only an automatic root width to `width`, leaving its height automatic so the
+    /// content can be measured before a final window size is chosen.
+    ///
+    /// A later call to [`Self::stretch_auto_size_to_fill`] in the same frame keeps this
+    /// width and pins only a still-automatic height. Like `stretch_auto_size_to_fill`,
+    /// the original style is restored the next time the node is requested.
+    pub fn stretch_auto_width_to_fill(&mut self, id: LayoutId, width: Pixels, scale_factor: f32) {
+        let style = self.taffy.style(id.0).expect(EXPECT_MESSAGE);
+        if !style.size.width.is_auto() {
+            return;
+        }
+        if let Some(node) = self.cache.nodes.get_mut(node_key(id.0)) {
+            node.stretched = true;
+        }
+        let mut style = style.clone();
+        style.size.width =
+            taffy::style::Dimension::length(round_to_device_pixel(width.0, scale_factor));
+        self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+    }
+
     // Used to understand performance
     #[allow(dead_code)]
     fn count_all_children(&self, parent: LayoutId) -> anyhow::Result<u32> {

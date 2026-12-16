@@ -1569,6 +1569,57 @@ impl WindowGlyphCache {
     }
 }
 
+/// The inputs a content-fit placement policy uses to choose a window rectangle.
+#[derive(Clone, Copy, Debug)]
+pub struct ContentFitPlacement {
+    /// The root's natural size when laid out at the current content width.
+    pub measured_size: Size<Pixels>,
+    /// The window's current client-area bounds in global logical pixels.
+    pub current_bounds: Bounds<Pixels>,
+    /// The visible bounds of the display containing the window.
+    pub work_area: Bounds<Pixels>,
+    /// The window's current scale factor.
+    pub scale_factor: f32,
+}
+
+/// The accepted result of a content-fit commit.
+#[derive(Clone, Copy, Debug)]
+pub struct ContentFitCommit {
+    /// The accepted window bounds, including the platform's quantized size.
+    pub bounds: Bounds<Pixels>,
+    /// The accepted client-area size in logical pixels.
+    pub content_size: Size<Pixels>,
+}
+
+/// Why content-fit could not be registered for a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentFitError {
+    /// The window's backend cannot apply content-fit bounds synchronously during a draw.
+    Unsupported,
+}
+
+impl Display for ContentFitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported => f.write_str("content-fit is not supported by this window backend"),
+        }
+    }
+}
+
+impl std::error::Error for ContentFitError {}
+
+struct ContentFitState {
+    placement: Box<dyn Fn(&ContentFitPlacement) -> Bounds<Pixels>>,
+    after_commit: Option<Box<dyn FnMut(ContentFitCommit, &mut Window, &mut App)>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CommittedContentFit {
+    bounds: Bounds<Pixels>,
+    content_size: Size<Pixels>,
+    scale_factor: f32,
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     pub(crate) handle: AnyWindowHandle,
@@ -1595,6 +1646,8 @@ pub struct Window {
     /// a given rem size.
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
+    content_fit: Option<ContentFitState>,
+    content_fit_committed: Option<CommittedContentFit>,
     layout_engine: Option<TaffyLayoutEngine>,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
@@ -2822,6 +2875,8 @@ impl Window {
             rem_size: px(16.),
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
+            content_fit: None,
+            content_fit_committed: None,
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
             element_id_stack: ElementIdStack::default(),
@@ -3566,6 +3621,16 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
+        if let Some(committed) = self.content_fit_committed {
+            if self.platform_window.bounds() == committed.bounds
+                && self.platform_window.content_size() == committed.content_size
+                && self.platform_window.scale_factor() == committed.scale_factor
+            {
+                return;
+            }
+            self.content_fit_committed = None;
+        }
+
         let scale_factor = self.platform_window.scale_factor();
         if self.scale_factor != scale_factor {
             self.scale_factor = scale_factor;
@@ -3702,6 +3767,36 @@ impl Window {
     /// platform reports the new geometry, not when this method returns.
     pub fn set_bounds(&mut self, bounds: Bounds<Pixels>) {
         self.platform_window.set_bounds(bounds);
+    }
+
+    /// Opts this window into content-fit layout before its first frame is drawn.
+    ///
+    /// In content-fit mode each draw measures the root at the current content width with an
+    /// unconstrained height, asks `placement` for the final window bounds, and commits those
+    /// bounds synchronously through the platform before laying out and painting the frame.
+    /// The returned width must equal the measured width; returning the current bounds declines
+    /// the fit and leaves the old viewport in place.
+    ///
+    /// `after_commit` runs after the platform accepts the bounds and before the final layout.
+    /// It is the place to update window chrome that is not derived from element styles, such as
+    /// backdrop geometry. It runs with the new viewport already installed.
+    ///
+    /// Returns [`ContentFitError::Unsupported`] when the platform cannot commit content-fit
+    /// bounds synchronously. Windows that do not call this method keep the viewport-fill path.
+    pub fn register_content_fit(
+        &mut self,
+        placement: impl Fn(&ContentFitPlacement) -> Bounds<Pixels> + 'static,
+        after_commit: impl FnMut(ContentFitCommit, &mut Window, &mut App) + 'static,
+    ) -> Result<(), ContentFitError> {
+        if !self.platform_window.supports_content_fit() {
+            return Err(ContentFitError::Unsupported);
+        }
+        self.content_fit = Some(ContentFitState {
+            placement: Box::new(placement),
+            after_commit: Some(Box::new(after_commit)),
+        });
+        self.content_fit_committed = None;
+        Ok(())
     }
 
     /// Returns whether or not the window is currently fullscreen
@@ -4596,7 +4691,7 @@ impl Window {
         }
 
         let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
-        let root_size = {
+        let mut root_size = {
             #[cfg(any(feature = "inspector", debug_assertions))]
             {
                 if self.inspector.is_some() {
@@ -4616,11 +4711,78 @@ impl Window {
         // Layout all root elements. Like the root element on the web, which
         // stretches to fill the viewport unless explicitly sized, window roots
         // fill the window when their size is `auto`.
-        let scale_factor = self.scale_factor();
+        let mut scale_factor = self.scale_factor();
         #[cfg(feature = "profiler")]
         let request_layout_start = self.window_profiler.now();
         let mut root_element = self.root.as_ref().unwrap().clone().into_any_element();
         let root_layout_id = root_element.request_layout(self, cx);
+
+        if let Some(mut content_fit) = self.content_fit.take() {
+            let measured_size = {
+                // Pin only the automatic width for measurement. The height stays automatic so
+                // normal-flow children contribute their natural size to the root.
+                self.layout_engine
+                    .as_mut()
+                    .unwrap()
+                    .stretch_auto_width_to_fill(root_layout_id, root_size.width, scale_factor);
+                root_element.layout_as_root(
+                    Size {
+                        width: AvailableSpace::Definite(root_size.width),
+                        height: AvailableSpace::MaxContent,
+                    },
+                    self,
+                    cx,
+                )
+            };
+            let current_bounds = self.bounds();
+            let work_area = self
+                .display(cx)
+                .map(|display| display.visible_bounds())
+                .unwrap_or_else(|| Bounds::new(Point::default(), self.viewport_size));
+            let proposed_bounds = (content_fit.placement)(&ContentFitPlacement {
+                measured_size,
+                current_bounds,
+                work_area,
+                scale_factor,
+            });
+
+            if proposed_bounds.size.width == measured_size.width
+                && proposed_bounds != current_bounds
+                && let Some(content_size) = self.platform_window.commit_content_fit(proposed_bounds)
+            {
+                scale_factor = self.platform_window.scale_factor();
+                if self.scale_factor != scale_factor {
+                    self.scale_factor = scale_factor;
+                    self.layout_engine.as_mut().unwrap().clear_layout_cache();
+                }
+                self.viewport_size = content_size;
+                let mut fitted_root_size = content_size;
+                #[cfg(any(feature = "inspector", debug_assertions))]
+                if self.inspector.is_some() {
+                    fitted_root_size.width =
+                        (fitted_root_size.width - _inspector_width).max(px(0.0));
+                }
+                root_size = fitted_root_size;
+                let bounds = Bounds::new(proposed_bounds.origin, content_size);
+                self.content_fit_committed = Some(CommittedContentFit {
+                    bounds,
+                    content_size,
+                    scale_factor,
+                });
+                if let Some(after_commit) = content_fit.after_commit.as_mut() {
+                    after_commit(
+                        ContentFitCommit {
+                            bounds,
+                            content_size,
+                        },
+                        self,
+                        cx,
+                    );
+                }
+            }
+            self.content_fit = Some(content_fit);
+        }
+
         #[cfg(feature = "profiler")]
         let prepaint_start = self.window_profiler.now();
         self.layout_engine
@@ -12942,6 +13104,403 @@ mod inspector_tests {
                 .flex()
                 .children((0..3).map(|_| div().size(px(10.)).flex_shrink_0()))
         }
+    }
+
+    struct ContentFitTestRoot {
+        rows: Rc<Cell<usize>>,
+        painted_viewports: Rc<RefCell<Vec<Size<Pixels>>>>,
+    }
+
+    impl Render for ContentFitTestRoot {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let rows = self.rows.get();
+            let painted_viewports = self.painted_viewports.clone();
+            div()
+                .flex()
+                .flex_col()
+                .child(div().h(px(52.)))
+                .child(div().h(px(52.) * rows as f32))
+                .on_children_prepainted(move |_, window, _| {
+                    painted_viewports.borrow_mut().push(window.viewport_size());
+                })
+        }
+    }
+
+    #[gpui::test]
+    fn content_fit_measures_commits_and_grows_with_rows(cx: &mut TestAppContext) {
+        let rows = Rc::new(Cell::new(2));
+        let placements = Rc::new(RefCell::new(Vec::new()));
+        let commits = Rc::new(RefCell::new(Vec::new()));
+        let painted_viewports = Rc::new(RefCell::new(Vec::new()));
+        let painted_at_commit = Rc::new(RefCell::new(Vec::new()));
+
+        let window = cx.open_window(size(px(720.), px(52.)), |window, _cx| {
+            window
+                .register_content_fit(
+                    {
+                        let placements = placements.clone();
+                        move |placement| {
+                            placements.borrow_mut().push(*placement);
+                            Bounds::new(placement.current_bounds.origin, placement.measured_size)
+                        }
+                    },
+                    {
+                        let commits = commits.clone();
+                        let painted_at_commit = painted_at_commit.clone();
+                        let painted_viewports = painted_viewports.clone();
+                        move |commit, window, _| {
+                            commits.borrow_mut().push(commit.content_size);
+                            painted_at_commit
+                                .borrow_mut()
+                                .push(painted_viewports.borrow().len());
+                            assert_eq!(window.viewport_size(), commit.content_size);
+                        }
+                    },
+                )
+                .expect("the test window supports content-fit");
+            ContentFitTestRoot {
+                rows: rows.clone(),
+                painted_viewports: painted_viewports.clone(),
+            }
+        });
+
+        let first_size = size(px(720.), px(156.));
+        assert_eq!(placements.borrow().len(), 1);
+        let first_placement = placements.borrow()[0];
+        assert_eq!(first_placement.measured_size, first_size);
+        assert_eq!(
+            first_placement.current_bounds,
+            Bounds::new(Point::default(), size(px(720.), px(52.)))
+        );
+        assert_eq!(
+            first_placement.work_area,
+            Bounds::from_corners(point(px(0.), px(0.)), point(px(1920.), px(1080.)))
+        );
+        assert_eq!(first_placement.scale_factor, 2.0);
+        assert_eq!(commits.borrow().as_slice(), &[first_size]);
+        assert_eq!(painted_at_commit.borrow().as_slice(), &[0]);
+        assert_eq!(painted_viewports.borrow().as_slice(), &[first_size]);
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap(),
+            first_size
+        );
+        assert_eq!(cx.test_window(window.into()).content_fit_commits().len(), 1);
+        rows.set(4);
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+
+        let second_size = size(px(720.), px(260.));
+        assert_eq!(placements.borrow().len(), 2);
+        assert_eq!(placements.borrow()[1].measured_size, second_size);
+        assert_eq!(commits.borrow().as_slice(), &[first_size, second_size]);
+        assert_eq!(
+            painted_at_commit.borrow().as_slice(),
+            &[0, 1],
+            "the after-commit hook runs before the final prepaint"
+        );
+        assert_eq!(
+            painted_viewports.borrow().as_slice(),
+            &[first_size, second_size],
+            "each draw prepaints exactly once at the accepted viewport size"
+        );
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap(),
+            second_size
+        );
+        assert_eq!(
+            cx.test_window(window.into())
+                .content_fit_commits()
+                .last()
+                .copied(),
+            Some(Bounds::new(Point::default(), second_size))
+        );
+    }
+
+    #[gpui::test]
+    fn content_fit_does_not_commit_unchanged_bounds(cx: &mut TestAppContext) {
+        let rows = Rc::new(Cell::new(2));
+        let placements = Rc::new(RefCell::new(Vec::new()));
+        let commits = Rc::new(RefCell::new(Vec::new()));
+        let painted_viewports = Rc::new(RefCell::new(Vec::new()));
+
+        let window = cx.open_window(size(px(720.), px(52.)), |window, _cx| {
+            window
+                .register_content_fit(
+                    {
+                        let placements = placements.clone();
+                        move |placement| {
+                            placements.borrow_mut().push(*placement);
+                            Bounds::new(placement.current_bounds.origin, placement.measured_size)
+                        }
+                    },
+                    {
+                        let commits = commits.clone();
+                        move |commit, _, _| commits.borrow_mut().push(commit.content_size)
+                    },
+                )
+                .unwrap();
+            ContentFitTestRoot {
+                rows: rows.clone(),
+                painted_viewports: painted_viewports.clone(),
+            }
+        });
+
+        let measured = size(px(720.), px(156.));
+        assert_eq!(commits.borrow().as_slice(), &[measured]);
+        assert_eq!(painted_viewports.borrow().as_slice(), &[measured]);
+
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(placements.borrow().len(), 2);
+        assert_eq!(commits.borrow().as_slice(), &[measured]);
+        assert_eq!(painted_viewports.borrow().as_slice(), &[measured, measured]);
+    }
+
+    #[gpui::test]
+    fn content_fit_reports_unsupported_when_the_backend_cannot_commit(cx: &mut TestAppContext) {
+        let rows = Rc::new(Cell::new(2));
+        let painted_viewports = Rc::new(RefCell::new(Vec::new()));
+        let window = cx.open_window(size(px(720.), px(52.)), |_window, _cx| ContentFitTestRoot {
+            rows: rows.clone(),
+            painted_viewports: painted_viewports.clone(),
+        });
+
+        cx.test_window(window.into())
+            .set_content_fit_supported(false);
+        let error = window
+            .update(cx, |_, window, _| {
+                window
+                    .register_content_fit(|placement| placement.current_bounds, |_, _, _| {})
+                    .unwrap_err()
+            })
+            .unwrap();
+        assert_eq!(error, ContentFitError::Unsupported);
+    }
+
+    #[gpui::test]
+    fn content_fit_rejects_width_change_and_current_bounds(cx: &mut TestAppContext) {
+        let rows = Rc::new(Cell::new(2));
+        let placements = Rc::new(RefCell::new(Vec::new()));
+        let commits = Rc::new(RefCell::new(Vec::new()));
+        let painted_viewports = Rc::new(RefCell::new(Vec::new()));
+
+        let window = cx.open_window(size(px(720.), px(52.)), |window, _cx| {
+            window
+                .register_content_fit(
+                    {
+                        let placements = placements.clone();
+                        move |placement| {
+                            let first = placements.borrow().is_empty();
+                            placements.borrow_mut().push(*placement);
+                            if first {
+                                Bounds::new(
+                                    placement.current_bounds.origin,
+                                    size(px(700.), placement.measured_size.height),
+                                )
+                            } else {
+                                placement.current_bounds
+                            }
+                        }
+                    },
+                    {
+                        let commits = commits.clone();
+                        move |commit, _, _| {
+                            commits.borrow_mut().push(commit.bounds);
+                        }
+                    },
+                )
+                .unwrap();
+            ContentFitTestRoot {
+                rows: rows.clone(),
+                painted_viewports: painted_viewports.clone(),
+            }
+        });
+
+        assert_eq!(
+            placements.borrow()[0].measured_size,
+            size(px(720.), px(156.))
+        );
+        assert!(commits.borrow().is_empty());
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap(),
+            size(px(720.), px(52.))
+        );
+        assert_eq!(
+            painted_viewports.borrow().as_slice(),
+            &[size(px(720.), px(52.))]
+        );
+
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        assert_eq!(placements.borrow().len(), 2);
+        assert_eq!(
+            placements.borrow()[1].measured_size,
+            size(px(720.), px(156.))
+        );
+        assert!(commits.borrow().is_empty());
+        assert_eq!(
+            painted_viewports.borrow().as_slice(),
+            &[size(px(720.), px(52.)); 2]
+        );
+    }
+
+    #[gpui::test]
+    fn content_fit_uses_work_area_and_moves_the_final_bounds(cx: &mut TestAppContext) {
+        let rows = Rc::new(Cell::new(2));
+        let placements = Rc::new(RefCell::new(Vec::new()));
+        let commits = Rc::new(RefCell::new(Vec::new()));
+        let painted_viewports = Rc::new(RefCell::new(Vec::new()));
+        let initial_bounds = Bounds::new(point(px(0.), px(1000.)), size(px(720.), px(52.)));
+
+        let window = cx.update(|cx| {
+            cx.open_window_sync(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(initial_bounds)),
+                    ..Default::default()
+                },
+                |window, cx| {
+                    window
+                        .register_content_fit(
+                            {
+                                let placements = placements.clone();
+                                move |placement| {
+                                    placements.borrow_mut().push(*placement);
+                                    let y = placement.work_area.bottom()
+                                        - placement.measured_size.height;
+                                    Bounds::new(
+                                        point(placement.current_bounds.origin.x, y),
+                                        placement.measured_size,
+                                    )
+                                }
+                            },
+                            {
+                                let commits = commits.clone();
+                                move |commit, _, _| {
+                                    commits.borrow_mut().push(commit.bounds);
+                                }
+                            },
+                        )
+                        .unwrap();
+                    cx.new(|_| ContentFitTestRoot {
+                        rows: rows.clone(),
+                        painted_viewports: painted_viewports.clone(),
+                    })
+                },
+            )
+            .unwrap()
+        });
+
+        assert_eq!(placements.borrow()[0].current_bounds, initial_bounds);
+        assert_eq!(
+            placements.borrow()[0].work_area,
+            Bounds::from_corners(point(px(0.), px(0.)), point(px(1920.), px(1080.)))
+        );
+        assert_eq!(placements.borrow()[0].scale_factor, 2.0);
+        assert_eq!(
+            placements.borrow()[0].measured_size,
+            size(px(720.), px(156.))
+        );
+        let accepted_bounds = Bounds::new(point(px(0.), px(924.)), size(px(720.), px(156.)));
+        assert_eq!(commits.borrow().as_slice(), &[accepted_bounds]);
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap(),
+            size(px(720.), px(156.))
+        );
+        assert_eq!(
+            painted_viewports.borrow().as_slice(),
+            &[size(px(720.), px(156.))]
+        );
+    }
+
+    #[gpui::test]
+    fn content_fit_adopts_quantized_size_and_consumes_echo(cx: &mut TestAppContext) {
+        let rows = Rc::new(Cell::new(2));
+        let placements = Rc::new(RefCell::new(Vec::new()));
+        let commits = Rc::new(RefCell::new(Vec::new()));
+        let painted_viewports = Rc::new(RefCell::new(Vec::new()));
+
+        let window = cx.open_window(size(px(720.), px(52.)), |_window, _cx| ContentFitTestRoot {
+            rows: rows.clone(),
+            painted_viewports: painted_viewports.clone(),
+        });
+        cx.test_window(window.into())
+            .set_content_fit_quantum(Some(px(10.)));
+        window
+            .update(cx, |_, window, _| {
+                window
+                    .register_content_fit(
+                        {
+                            let placements = placements.clone();
+                            move |placement| {
+                                placements.borrow_mut().push(*placement);
+                                Bounds::new(
+                                    placement.current_bounds.origin,
+                                    placement.measured_size,
+                                )
+                            }
+                        },
+                        {
+                            let commits = commits.clone();
+                            move |commit, _, _| commits.borrow_mut().push(commit.content_size)
+                        },
+                    )
+                    .unwrap()
+            })
+            .unwrap();
+
+        cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        let accepted = size(px(720.), px(160.));
+        assert_eq!(
+            placements.borrow()[0].measured_size,
+            size(px(720.), px(156.))
+        );
+        assert_eq!(commits.borrow().as_slice(), &[accepted]);
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap(),
+            accepted
+        );
+        assert_eq!(painted_viewports.borrow().last().copied(), Some(accepted));
+
+        // A real Windows commit produces both WM_SIZE and WM_MOVE notifications against
+        // the same accepted rectangle. Neither may trigger another viewport adoption or fit.
+        cx.test_window(window.into()).simulate_resize(accepted);
+        cx.test_window(window.into()).simulate_resize(accepted);
+        cx.run_until_parked();
+        assert_eq!(placements.borrow().len(), 1);
+        assert_eq!(commits.borrow().len(), 1);
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap(),
+            accepted
+        );
+
+        let different = size(px(720.), px(170.));
+        cx.test_window(window.into()).simulate_resize(different);
+        cx.run_until_parked();
+        assert_eq!(placements.borrow().len(), 2);
+        assert_eq!(
+            placements.borrow()[1].current_bounds,
+            Bounds::new(Point::default(), different)
+        );
+        assert_eq!(commits.borrow().len(), 2);
+        assert_eq!(
+            window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap(),
+            accepted
+        );
     }
 
     fn assert_closed_inspector(window: AnyWindowHandle, cx: &mut TestAppContext) {

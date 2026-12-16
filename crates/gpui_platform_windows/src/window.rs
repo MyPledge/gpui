@@ -49,6 +49,8 @@ impl std::ops::Deref for WindowsWindow {
 pub struct WindowsWindowState {
     pub origin: Cell<Point<Pixels>>,
     pub logical_size: Cell<Size<Pixels>>,
+    /// Set while a content-fit `SetWindowPos` call is delivering its own `WM_SIZE`.
+    pub content_fit_in_progress: Cell<bool>,
     pub min_size: Option<Size<Pixels>>,
     pub fullscreen_restore_bounds: Cell<Bounds<Pixels>>,
     pub border_offset: WindowBorderOffset,
@@ -183,6 +185,7 @@ impl WindowsWindowState {
         Ok(Self {
             origin: Cell::new(origin),
             logical_size: Cell::new(logical_size),
+            content_fit_in_progress: Cell::new(false),
             fullscreen_restore_bounds: Cell::new(fullscreen_restore_bounds),
             border_offset,
             window_theme: RefCell::new(None),
@@ -815,6 +818,45 @@ impl PlatformWindow for WindowsWindow {
                 }
             })
             .detach();
+    }
+
+    fn supports_content_fit(&self) -> bool {
+        true
+    }
+
+    fn commit_content_fit(&mut self, bounds: Bounds<Pixels>) -> Option<Size<Pixels>> {
+        let hwnd = self.inner.hwnd;
+        self.refresh_frame_offset(hwnd);
+        let device_bounds = bounds.to_device_pixels(self.scale_factor());
+        let rect = calculate_window_rect(device_bounds, &self.state.border_offset);
+
+        // This runs during a draw on the window thread. SetWindowPos delivers WM_SIZE (and
+        // usually WM_MOVE) synchronously; `content_fit_in_progress` lets WM_SIZE update the
+        // backend's logical size and renderer without scheduling a callback into an App that is
+        // already borrowed. The deferred move notification is discarded by Window's committed-fit
+        // record. Do not queue this call on the executor: the same draw paints against its result.
+        self.state.content_fit_in_progress.set(true);
+        let result = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        self.state.content_fit_in_progress.set(false);
+
+        if let Err(error) = result {
+            Err::<(), _>(error)
+                .context("unable to commit content-fit window bounds")
+                .log_err();
+            return None;
+        }
+
+        Some(self.state.content_size())
     }
 
     fn scale_factor(&self) -> f32 {

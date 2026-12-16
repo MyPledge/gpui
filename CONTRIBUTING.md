@@ -55,6 +55,19 @@ When preparing your PR:
 - **Keep each PR about one thing**, leaving unrelated features and refactoring for another PR.
 - **Sign the [Contributor License Agreement](https://zed.dev/cla)** so that your contribution can be merged.
 
+### Platform window geometry
+
+Windows callbacks can re-enter the window procedure while GPUI is already
+updating, so a platform backend must defer application observers until the
+callback returns. The one exception is the opt-in content-fit commit:
+`PlatformWindow::commit_content_fit` runs synchronously during a draw on the
+window thread and reads back the client size Windows accepted. Its `WM_SIZE`
+must update the backend's logical size and renderer but must not schedule an
+application observer. A re-entrancy guard distinguishes that message from
+user- or OS-initiated resizing, and the window consumes the matching deferred
+notification without another viewport change. Other backends leave the
+default implementation returning `None` and report content fit as unsupported.
+
 ### Pull request titles
 
 We squash-merge pull requests, so the PR title becomes the commit subject on `main`.

@@ -49,6 +49,8 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Add opt-in content-fit windows through `Window::register_content_fit`. A window can measure its root at the current content width, commit an application-placed window bounds synchronously when the backend supports it, and lay out and paint the accepted size in the same frame.
+- gpui_platform_windows: Apply content-fit window bounds synchronously on the window thread and suppress the resulting deferred resize observer; windows on unsupported backends return `ContentFitError::Unsupported`.
 - gpui: Add `CursorStyle::Move`, a four-way move cursor. The Windows backend maps it to `IDC_SIZEALL`, the web backend to `move`, X11 to `move`/`fleur`/`all-scroll`, Wayland to `Shape::Move`, and macOS uses its open-hand cursor as a fallback because AppKit has no public four-way move cursor.
 - gpui: Add `App::try_write_to_clipboard` and `Platform::try_write_to_clipboard`, which report why a clipboard write failed through the new `ClipboardWriteError`; `App::write_to_clipboard` keeps its signature and logs the reported error.
 - gpui: Add `Window::show_window(focus)` and `Window::hide_window()`, plus `PresentStatus` and the `PlatformWindow::present`, `show` and `hide` methods. `show_window` reveals a window through the platform only after a frame has been presented successfully, and `hide_window` cancels a reveal that has not happened yet. Backends that don't override `present` keep the previous behavior: drawing reveals the window.

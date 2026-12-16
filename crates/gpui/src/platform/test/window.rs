@@ -1,3 +1,4 @@
+use crate::px;
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
     HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
@@ -52,6 +53,10 @@ pub(crate) struct TestWindowState {
     start_window_move_count: usize,
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
+    content_fit_commits: Vec<Bounds<Pixels>>,
+    content_fit_quantum: Option<Pixels>,
+    content_fit_supported: bool,
+    present_count: usize,
     visual_viewport: Option<Bounds<Pixels>>,
     visual_viewport_callback: Option<Box<dyn FnMut()>>,
     insets: WindowInsets,
@@ -156,6 +161,10 @@ impl TestWindow {
             start_window_move_count: 0,
             hover_status_change_callback: None,
             resize_callback: None,
+            content_fit_commits: Vec::new(),
+            content_fit_quantum: None,
+            content_fit_supported: true,
+            present_count: 0,
             visual_viewport: None,
             visual_viewport_callback: None,
             insets: WindowInsets::default(),
@@ -310,6 +319,27 @@ impl TestWindow {
 
     pub fn text_input_state_changes(&self) -> Vec<TextInputStateChange> {
         self.0.lock().text_input_state_changes.clone()
+    }
+
+    /// Bounds accepted through the content-fit commit path, in call order.
+    pub fn content_fit_commits(&self) -> Vec<Bounds<Pixels>> {
+        self.0.lock().content_fit_commits.clone()
+    }
+
+    /// The number of frames submitted to the test platform.
+    pub fn present_count(&self) -> usize {
+        self.0.lock().present_count
+    }
+
+    /// Makes content-fit commits round their height up to a quantum, as a backend that
+    /// quantizes logical pixels might. `None` keeps the requested size.
+    pub fn set_content_fit_quantum(&mut self, quantum: Option<Pixels>) {
+        self.0.lock().content_fit_quantum = quantum;
+    }
+
+    /// Controls whether this test window reports the content-fit platform capability.
+    pub fn set_content_fit_supported(&mut self, supported: bool) {
+        self.0.lock().content_fit_supported = supported;
     }
 
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
@@ -508,6 +538,21 @@ impl PlatformWindow for TestWindow {
         drop(lock);
         callback(bounds.size, scale_factor);
         self.0.lock().resize_callback = Some(callback);
+    }
+
+    fn supports_content_fit(&self) -> bool {
+        self.0.lock().content_fit_supported
+    }
+
+    fn commit_content_fit(&mut self, mut bounds: Bounds<Pixels>) -> Option<Size<Pixels>> {
+        let mut state = self.0.lock();
+        if let Some(quantum) = state.content_fit_quantum {
+            let quantum = quantum.0.max(1.0);
+            bounds.size.height = px((bounds.size.height.0 / quantum).ceil() * quantum);
+        }
+        state.bounds = bounds;
+        state.content_fit_commits.push(bounds);
+        Some(bounds.size)
     }
 
     fn scale_factor(&self) -> f32 {
@@ -779,7 +824,11 @@ impl PlatformWindow for TestWindow {
     }
 
     fn present(&self, scene: &Scene) -> PresentStatus {
-        let status = self.0.lock().present_status;
+        let status = {
+            let mut state = self.0.lock();
+            state.present_count += 1;
+            state.present_status
+        };
         match status {
             PresentStatus::Presented | PresentStatus::Skipped => self.draw(scene),
             PresentStatus::Failed => {}

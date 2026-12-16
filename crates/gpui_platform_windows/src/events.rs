@@ -278,6 +278,12 @@ impl WindowsWindowInner {
         if should_resize_renderer {
             self.state.renderer.borrow_mut().resize(device_size);
         }
+        // The content-fit commit already owns this WM_SIZE: Window installs the accepted
+        // viewport before laying out and painting, so scheduling a normal resize callback
+        // would re-enter an App that is currently inside draw_roots with a no-op notification.
+        if !should_schedule_resize_callback(self.state.content_fit_in_progress.get()) {
+            return;
+        }
         // Windows delivers `WM_SIZE` from inside `SetWindowPos` and during modal
         // resize loops, which can re-enter the window procedure while GPUI is
         // updating. Report the new geometry after the notification returns.
@@ -2029,6 +2035,10 @@ fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Opt
     }
 }
 
+fn should_schedule_resize_callback(content_fit_in_progress: bool) -> bool {
+    !content_fit_in_progress
+}
+
 fn notify_frame_changed(handle: HWND) {
     unsafe {
         SetWindowPos(
@@ -2054,11 +2064,24 @@ fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
+    use super::{hidden_titlebar_getobject_result, should_schedule_resize_callback};
+    use gpui::{DevicePixels, px, size};
+    use std::cell::Cell;
     use windows::Win32::{
         Foundation::{E_NOINTERFACE, LPARAM},
         UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
     };
+
+    #[test]
+    fn content_fit_size_change_updates_state_without_deferred_callback() {
+        // WM_SIZE from inside a content-fit SetWindowPos updates the backend state and resize
+        // target immediately. It must not queue the ordinary application resize callback.
+        let logical_size = Cell::new(size(px(720.), px(52.)));
+        logical_size.set(size(DevicePixels(1440), DevicePixels(312)).to_pixels(2.0));
+        assert_eq!(logical_size.get(), size(px(720.), px(156.)));
+        assert!(!should_schedule_resize_callback(true));
+        assert!(should_schedule_resize_callback(false));
+    }
 
     #[test]
     fn test_hidden_titlebar_suppresses_native_titlebar_getobject() {

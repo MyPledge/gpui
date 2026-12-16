@@ -1327,6 +1327,20 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_bounds(&mut self, bounds: Bounds<Pixels>) {
         self.resize(bounds.size)
     }
+    /// Whether this backend can apply [`Self::commit_content_fit`] during a draw.
+    fn supports_content_fit(&self) -> bool {
+        false
+    }
+    /// Applies content-fit bounds synchronously during a draw and returns the accepted
+    /// client-area size in logical pixels.
+    ///
+    /// Implementations must not invoke GPUI callbacks from this method: the window is
+    /// already inside its draw. A backend that needs a later resize notification must
+    /// deliver it asynchronously, like any other resize. Returning `None` means the
+    /// operation is unsupported.
+    fn commit_content_fit(&mut self, _bounds: Bounds<Pixels>) -> Option<Size<Pixels>> {
+        None
+    }
     fn scale_factor(&self) -> f32;
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
